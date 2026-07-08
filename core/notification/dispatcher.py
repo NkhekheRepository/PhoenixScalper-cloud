@@ -47,7 +47,8 @@ class NotificationDispatcher:
             regime_confidence = regime_dict.get("confidence")
 
         if regime_label and self._last_regime_label is not None and regime_label != self._last_regime_label:
-            self._send_regime_change(self._last_regime_label, regime_label, regime_confidence, regime_mode)
+            if regime_confidence is None or regime_confidence >= 0.5:
+                self._send_regime_change(self._last_regime_label, regime_label, regime_confidence, regime_mode)
         if regime_label:
             self._last_regime_label = regime_label
 
@@ -107,7 +108,7 @@ class NotificationDispatcher:
         msg = (
             f"*PhoenixScalper {self._version} Started*\n"
             f"Capital: ${wallet:.2f} | Run: DRY\n"
-            f"Max Trades: 5 | Leverage: 30x\n"
+            f"Max Trades: 5 | Leverage: 50x\n"
             f"_Scalper AI {self._version}_"
         )
         self._alerts.success("System Started", msg, category="system")

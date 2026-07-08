@@ -1,7 +1,7 @@
 services:
   phoenix-scalper:
     build: .
-    container_name: phoenix-scalper-aws
+    container_name: phoenix-scalper-dev
     restart: unless-stopped
     dns:
       - 8.8.8.8

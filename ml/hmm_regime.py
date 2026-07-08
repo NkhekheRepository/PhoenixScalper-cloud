@@ -1,6 +1,7 @@
 import numpy as np
 import logging
 from scipy.special import logsumexp
+from sklearn.preprocessing import StandardScaler
 
 logger = logging.getLogger(__name__)
 
@@ -189,7 +190,6 @@ class RegimeDetector:
 
 def compute_hmm_features(returns: np.ndarray, vol: np.ndarray, volume_change: np.ndarray) -> dict:
     n = len(returns)
-
     obs = np.column_stack([returns, vol, volume_change])
 
     max_train = 1000
@@ -199,11 +199,15 @@ def compute_hmm_features(returns: np.ndarray, vol: np.ndarray, volume_change: np
     else:
         obs_train = obs
 
-    hmm = RegimeDetector(n_states=3, n_iter=5)
-    hmm.fit(obs_train)
+    scaler = StandardScaler()
+    obs_train_scaled = scaler.fit_transform(obs_train)
+    obs_scaled = scaler.transform(obs)
 
-    regime = hmm.predict_regime_fast(obs)
-    regime_probs = hmm.predict_regime_probs_fast(obs)
+    hmm = RegimeDetector(n_states=3, n_iter=100)
+    hmm.fit(obs_train_scaled)
+
+    regime = hmm.predict_regime_fast(obs_scaled)
+    regime_probs = hmm.predict_regime_probs_fast(obs_scaled)
 
     regime_stability = np.zeros(n)
     transition_risk = np.zeros(n)

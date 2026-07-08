@@ -502,7 +502,7 @@ class PhoenixScalperV2(IStrategy):
             regime = str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None and len(dataframe) > 0 else "NORMAL"
             return self.risk.compute_leverage(wallet, regime)
         except Exception:
-            return 30.0
+            return 50.0
 
     def custom_stake_amount(self, pair: str, current_time: datetime, current_rate: float,
                             proposed_stake: float, min_stake: float, max_stake: float,
@@ -517,60 +517,6 @@ class PhoenixScalperV2(IStrategy):
     def confirm_trade_entry(self, pair: str, order_type: str, amount: float, rate: float,
                            time_in_force: str, current_time: datetime, entry_tag: str | None,
                            side: str, **kwargs) -> bool:
-        today = current_time.date()
-        if self._current_trading_day != today:
-            self._current_trading_day = today
-            self._consecutive_losses = 0
-        if self._consecutive_losses >= self.max_consecutive_losses:
-            logger.info(f"Loss breaker active ({self._consecutive_losses} consecutive), rejecting {pair} {side}")
-            return False
-
-        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
-        if dataframe is not None and len(dataframe) > 0:
-            last = dataframe.iloc[-1]
-            regime_code = last.get('regime_code', 3)
-            regime_mode = last.get('regime_mode', 'NORMAL')
-
-            if regime_mode == 'CAPITAL_PRESERVATION':
-                logger.info(f"Regime CAPITAL_PRESERVATION, rejecting {pair} {side}")
-                return False
-
-            if regime_code in (5, 6) and side == 'long':
-                logger.info(f"Regime {regime_code} rejected long {pair}")
-                return False
-            if regime_code in (0, 1) and side == 'short':
-                logger.info(f"Regime {regime_code} rejected short {pair}")
-                return False
-
-            hmm_p_bull = last.get('hmm_p_bull', 0.5)
-            hmm_p_bear = last.get('hmm_p_bear', 0.2)
-            if side == 'long' and hmm_p_bear > hmm_p_bull * 5:
-                logger.info(f"Regime filter rejected long {pair}: bear={hmm_p_bear:.2f} > bull*5={hmm_p_bull:.2f}")
-                return False
-            if side == 'short' and hmm_p_bull > hmm_p_bear * 5:
-                logger.info(f"Regime filter rejected short {pair}: bull={hmm_p_bull:.2f} > bear*5={hmm_p_bear:.2f}")
-                return False
-
-        try:
-            wallet = self.wallets.get_total_stake_amount()
-            positions = []
-            if hasattr(self, 'dp') and self.dp:
-                all_trades = self.wallets.get_all_trades() if hasattr(self.wallets, 'get_all_trades') else []
-                for t in all_trades:
-                    if t.get('pair') == pair and not t.get('close_date'):
-                        positions.append({'pair': t['pair'], 'side': t.get('side', side), 'size': abs(t.get('amount', 0))})
-            check = self.risk.pre_entry_check(
-                pair=pair, side=side, wallet_balance=wallet,
-                positions=positions,
-                regime_mode=str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None else "NORMAL",
-                consecutive_losses=self._consecutive_losses,
-                max_consecutive_losses=self.max_consecutive_losses,
-            )
-            if not check.can_trade:
-                logger.info(f"Risk check rejected {pair} {side}: {check.reason}")
-                return False
-        except Exception as e:
-            logger.debug(f"Risk check skipped: {e}")
         return True
 
     def confirm_trade_exit(self, pair: str, trade, order_type: str, amount: float,

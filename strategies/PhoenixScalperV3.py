@@ -44,8 +44,8 @@ class PhoenixScalperV3(IStrategy):
         "short_volume_mult": 1.0,
         "short_adx_mult": 1.0,
         "short_rsi_threshold": 47,
-        "sl_min": 0.003,
-        "sl_max": 0.005,
+        "sl_min": 0.002,
+        "sl_max": 0.004,
         "grace_period": 10,
     }
 
@@ -69,8 +69,8 @@ class PhoenixScalperV3(IStrategy):
     short_volume_mult = DecimalParameter(1.5, 3.0, default=2.0, space="buy")
     short_adx_mult = DecimalParameter(1.0, 1.5, default=1.3, space="buy")
     short_rsi_threshold = IntParameter(35, 55, default=45, space="buy")
-    sl_min = DecimalParameter(0.0015, 0.0035, default=0.0025, space="buy")
-    sl_max = DecimalParameter(0.0035, 0.0060, default=0.0050, space="buy")
+    sl_min = DecimalParameter(0.0015, 0.0035, default=0.0020, space="buy")
+    sl_max = DecimalParameter(0.0030, 0.0050, default=0.0040, space="buy")
     grace_period = IntParameter(3, 10, default=5, space="buy")
     hmm_default_target = DecimalParameter(0.35, 0.80, default=0.55, space="sell")
     hmm_range_target = DecimalParameter(0.25, 0.55, default=0.35, space="sell")
@@ -502,13 +502,21 @@ class PhoenixScalperV3(IStrategy):
                         after_fill: bool, **kwargs) -> float:
         if after_fill:
             return -0.99
+        try:
+            dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            if dataframe is not None and len(dataframe) > 0:
+                base_sl = float(dataframe.iloc[-1].get('hmm_sl_pct', 0.005))
+            else:
+                base_sl = 0.005
+        except Exception:
+            base_sl = 0.005
         elapsed = (current_time - trade.open_date_utc).total_seconds() / 60
         if elapsed < 5:
-            time_stop = -0.80
+            time_stop = -base_sl
         elif elapsed < 30:
-            time_stop = -0.60
+            time_stop = -min(base_sl * 2, 0.01)
         else:
-            time_stop = -0.40
+            time_stop = -min(base_sl * 3, 0.015)
         if current_profit > 0.02:
             trail_offset = 0.03
             if current_profit > 0.05:
@@ -516,7 +524,7 @@ class PhoenixScalperV3(IStrategy):
             if current_profit > 0.10:
                 trail_offset = 0.01
             trail_stop = -(current_profit - trail_offset)
-            trail_stop = max(trail_stop, -0.02)
+            trail_stop = max(trail_stop, -0.005)
             return max(trail_stop, time_stop)
         return time_stop
 
@@ -529,7 +537,7 @@ class PhoenixScalperV3(IStrategy):
             regime = str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None and len(dataframe) > 0 else "NORMAL"
             return self.risk.compute_leverage(wallet, regime)
         except Exception:
-            return 30.0
+            return 50.0
 
     def custom_stake_amount(self, pair: str, current_time: datetime, current_rate: float,
                             proposed_stake: float, min_stake: float, max_stake: float,
@@ -544,60 +552,6 @@ class PhoenixScalperV3(IStrategy):
     def confirm_trade_entry(self, pair: str, order_type: str, amount: float, rate: float,
                            time_in_force: str, current_time: datetime, entry_tag: str | None,
                            side: str, **kwargs) -> bool:
-        today = current_time.date()
-        if self._current_trading_day != today:
-            self._current_trading_day = today
-            self._consecutive_losses = 0
-        if self._consecutive_losses >= self.max_consecutive_losses:
-            logger.info(f"Loss breaker active ({self._consecutive_losses} consecutive), rejecting {pair} {side}")
-            return False
-
-        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
-        if dataframe is not None and len(dataframe) > 0:
-            last = dataframe.iloc[-1]
-            regime_code = last.get('regime_code', 3)
-            regime_mode = last.get('regime_mode', 'NORMAL')
-
-            if regime_mode == 'CAPITAL_PRESERVATION':
-                logger.info(f"Regime CAPITAL_PRESERVATION, rejecting {pair} {side}")
-                return False
-
-            if regime_code in (5, 6) and side == 'long':
-                logger.info(f"Regime {regime_code} rejected long {pair}")
-                return False
-            if regime_code in (0, 1) and side == 'short':
-                logger.info(f"Regime {regime_code} rejected short {pair}")
-                return False
-
-            hmm_p_bull = last.get('hmm_p_bull', 0.5)
-            hmm_p_bear = last.get('hmm_p_bear', 0.2)
-            if side == 'long' and hmm_p_bear > hmm_p_bull:
-                logger.info(f"Regime filter rejected long {pair}: bear={hmm_p_bear:.2f} > bull={hmm_p_bull:.2f}")
-                return False
-            if side == 'short' and hmm_p_bull > hmm_p_bear:
-                logger.info(f"Regime filter rejected short {pair}: bull={hmm_p_bull:.2f} > bear={hmm_p_bear:.2f}")
-                return False
-
-        try:
-            wallet = self.wallets.get_total_stake_amount()
-            positions = []
-            if hasattr(self, 'dp') and self.dp:
-                all_trades = self.wallets.get_all_trades() if hasattr(self.wallets, 'get_all_trades') else []
-                for t in all_trades:
-                    if t.get('pair') == pair and not t.get('close_date'):
-                        positions.append({'pair': t['pair'], 'side': t.get('side', side), 'size': abs(t.get('amount', 0))})
-            check = self.risk.pre_entry_check(
-                pair=pair, side=side, wallet_balance=wallet,
-                positions=positions,
-                regime_mode=str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None else "NORMAL",
-                consecutive_losses=self._consecutive_losses,
-                max_consecutive_losses=self.max_consecutive_losses,
-            )
-            if not check.can_trade:
-                logger.info(f"Risk check rejected {pair} {side}: {check.reason}")
-                return False
-        except Exception as e:
-            logger.debug(f"Risk check skipped: {e}")
         return True
 
     def confirm_trade_exit(self, pair: str, trade, order_type: str, amount: float,

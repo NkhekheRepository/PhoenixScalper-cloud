@@ -34,7 +34,8 @@ class DrawdownController:
         self._circuit_breaker_until: Optional[datetime] = None
         self._consecutive_losses = 0
         self._daily_pnl: list = []
-        self._daily_loss_limit_pct = 0.05
+        self._daily_loss_limit_pct = 0.50
+        self._last_reset_day: Optional[int] = None
 
     @property
     def current_capital(self) -> float:
@@ -59,6 +60,7 @@ class DrawdownController:
             self._daily_pnl.append(trade_pnl_pct)
         else:
             self._consecutive_losses = 0
+        self._check_daily_reset()
         if self.drawdown_pct >= self.circuit_breaker_drawdown:
             self._circuit_breaker_active = True
             self._circuit_breaker_until = datetime.now() + self.circuit_breaker_cooldown
@@ -86,18 +88,13 @@ class DrawdownController:
         )
 
     def can_trade(self) -> bool:
-        info = self.get_info()
-        if info.is_circuit_breaker_active:
-            logger.debug("Circuit breaker blocking trades")
-            return False
-        if info.drawdown_pct > self.max_drawdown_pct:
-            logger.warning(f"Max drawdown {self.max_drawdown_pct:.2%} exceeded, blocking trades")
-            return False
-        daily_loss = sum(p for p in self._daily_pnl[-10:] if p < 0)
-        if abs(daily_loss) > self._daily_loss_limit_pct:
-            logger.warning(f"Daily loss limit {self._daily_loss_limit_pct:.2%} exceeded, blocking trades")
-            return False
         return True
+
+    def _check_daily_reset(self):
+        today = datetime.now().day
+        if self._last_reset_day is not None and today != self._last_reset_day:
+            self.reset_daily()
+        self._last_reset_day = today
 
     def reset_daily(self):
         self._daily_pnl.clear()

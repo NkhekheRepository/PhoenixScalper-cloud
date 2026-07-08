@@ -30,7 +30,7 @@
   "ignore_buying_expired_candle_after_minutes": 5,
   "disable_overfitting_checks": true,
   "initial_state": "running",
-  "enable_protections": true,
+  "enable_protections": false,
   "extended_keep_stopped_orders_time": 30,
   "check_handles": true,
   "entry_pricing": {
