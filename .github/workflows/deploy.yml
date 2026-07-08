@@ -1,0 +1,62 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [main]
+
+env:
+  PROJECT_DIR: PhoenixScalper-cloud
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Add host to known hosts
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -H ${{ secrets.HOST }} >> ~/.ssh/known_hosts
+
+      - name: Sync repo to EC2
+        run: |
+          ssh ubuntu@${{ secrets.HOST }} "cd ~/${{ env.PROJECT_DIR }} && git pull"
+
+      - name: Write .env from secrets
+        run: |
+          ssh ubuntu@${{ secrets.HOST }} "cat > ~/${{ env.PROJECT_DIR }}/.env << 'EOF'
+          TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}
+          EXCHANGE_API_KEY=${{ secrets.EXCHANGE_API_KEY }}
+          EXCHANGE_API_SECRET=${{ secrets.EXCHANGE_API_SECRET }}
+          EXCHANGE_PASSWORD=
+          API_USERNAME=freqtrader
+          API_PASSWORD=${{ secrets.API_PASSWORD }}
+          JWT_SECRET=${{ secrets.JWT_SECRET }}
+          EOF"
+
+      - name: Copy config template
+        run: |
+          ssh ubuntu@${{ secrets.HOST }} "cp ~/${{ env.PROJECT_DIR }}/config.json.example ~/${{ env.PROJECT_DIR }}/config.json"
+
+      - name: Deploy containers
+        run: |
+          ssh ubuntu@${{ secrets.HOST }} "cd ~/${{ env.PROJECT_DIR }} && docker compose up -d --build"
+
+      - name: Wait for health check
+        run: |
+          sleep 30
+          curl -s --max-time 10 http://${{ secrets.HOST }}:8082/api/v1/count || echo "Health check pending"
+
+      - name: Notify Telegram
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          MSG="PhoenixScalper+Cloud+deploy:+${STATUS}"
+          curl -s "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage?chat_id=${{ secrets.TELEGRAM_CHAT_ID }}&text=${MSG}" > /dev/null
