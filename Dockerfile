@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir \
 
 COPY strategies/ /freqtrade/strategies/
 COPY ml/ /freqtrade/ml/
+COPY core/ /freqtrade/core/
 COPY scripts/ /freqtrade/scripts/
 
 WORKDIR /freqtrade

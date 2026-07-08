@@ -18,7 +18,7 @@ class PhoenixScalperV3(IStrategy):
 
     timeframe = "5m"
     startup_candle_count = 100
-    process_only_new_candles = False
+    process_only_new_candles = True
     can_short = True
     position_adjustment_enable = False
 
@@ -31,7 +31,7 @@ class PhoenixScalperV3(IStrategy):
 
     max_open_trades = 5
 
-    MAX_CONSECUTIVE_LOSSES = 999
+    max_consecutive_losses = 5
 
     buy_params = {
         "ema_fast": 7,
@@ -82,6 +82,74 @@ class PhoenixScalperV3(IStrategy):
         self._current_trading_day = None
         self._hmm_last_train = {}
         self._kalman_last_train = {}
+        self._risk = None
+        self._metrics = None
+        self._alerts = None
+        self._health = None
+        self._dashboard = None
+        self._healer = None
+        self._notify = None
+        self._last_regime = {}
+
+    @property
+    def risk(self):
+        if self._risk is None:
+            from core.risk.risk_orchestrator import RiskOrchestrator
+            cap = self.wallets.get_total_stake_amount() if hasattr(self, 'wallets') else 1000.0
+            self._risk = RiskOrchestrator(initial_capital=cap)
+        return self._risk
+
+    @property
+    def metrics(self):
+        if self._metrics is None:
+            from core.monitoring.metrics_collector import MetricsCollector
+            self._metrics = MetricsCollector()
+        return self._metrics
+
+    @property
+    def alerts(self):
+        if self._alerts is None:
+            from core.monitoring.alert_manager import AlertManager
+            self._alerts = AlertManager(telegram_sender=lambda msg: self.dp.send_msg(msg) if hasattr(self, 'dp') else None)
+        return self._alerts
+
+    @property
+    def health(self):
+        if self._health is None:
+            from core.monitoring.health_checker import HealthChecker
+            self._health = HealthChecker()
+        return self._health
+
+    @property
+    def dashboard(self):
+        if self._dashboard is None:
+            from core.monitoring.dashboard_data import DashboardDataProvider
+            self._dashboard = DashboardDataProvider()
+        return self._dashboard
+
+    @property
+    def healer(self):
+        if self._healer is None:
+            from core.recovery.self_healer import SelfHealer
+            self._healer = SelfHealer()
+            self._healer.set_send_alert_fn(
+                lambda sev, title, msg: self.alerts.send_alert(sev, title, msg, category="recovery")
+            )
+        return self._healer
+
+    @property
+    def notify(self):
+        if self._notify is None:
+            from core.notification.dispatcher import NotificationDispatcher
+            self._notify = NotificationDispatcher(
+                telegram_sender=lambda msg: self.dp.send_msg(msg, always_send=True),
+                alerts=self.alerts,
+                metrics=self.metrics,
+                health=self.health,
+                risk=self.risk,
+                version="V3",
+            )
+        return self._notify
 
     _hmm_cache = {}
     _kalman_cache = {}
@@ -215,8 +283,78 @@ class PhoenixScalperV3(IStrategy):
 
         dataframe['hmm_target'] = self._compute_hmm_target(dataframe)
         dataframe['hmm_sl_pct'] = self._compute_hmm_sl(dataframe)
+        self.health.record_data_fresh()
 
+        try:
+            from core.regime.volatility_detector import VolatilityDetector
+            from core.regime.trend_detector import TrendDetector
+            from core.regime.consensus_engine import RegimeConsensus
+
+            vol_detector = VolatilityDetector()
+            vol_features = vol_detector.compute(
+                dataframe['high'].values,
+                dataframe['low'].values,
+                dataframe['close'].values
+            )
+            for col, values in vol_features.items():
+                dataframe[f'vol_{col}'] = self._align_array(values, len(dataframe))
+
+            trend_detector = TrendDetector()
+            trend_features = trend_detector.compute(
+                dataframe['close'].values,
+                dataframe['high'].values,
+                dataframe['low'].values
+            )
+            for col, values in trend_features.items():
+                dataframe[col] = self._align_array(values, len(dataframe))
+
+            consolidated_trend = trend_detector.consolidate({
+                k: dataframe[k].values for k in
+                ['trend_direction', 'price_vs_ema50', 'price_vs_ema200', 'histogram']
+            })
+            for col, values in consolidated_trend.items():
+                dataframe[col] = self._align_array(values, len(dataframe))
+
+            engine = RegimeConsensus()
+            n = len(dataframe)
+            regime_signal = engine.compute(
+                hmm_features={'hmm_regime': dataframe['hmm_regime'].values if 'hmm_regime' in dataframe else np.zeros(n),
+                              'hmm_p_bull': dataframe['hmm_p_bull'].values if 'hmm_p_bull' in dataframe else np.full(n, 0.33),
+                              'hmm_p_range': dataframe['hmm_p_range'].values if 'hmm_p_range' in dataframe else np.full(n, 0.34),
+                              'hmm_p_bear': dataframe['hmm_p_bear'].values if 'hmm_p_bear' in dataframe else np.full(n, 0.33),
+                              'hmm_regime_stability': dataframe['hmm_regime_stability'].values if 'hmm_regime_stability' in dataframe else np.full(n, 0.5),
+                              'hmm_transition_risk': dataframe['hmm_transition_risk'].values if 'hmm_transition_risk' in dataframe else np.full(n, 0.3)},
+                trend_features=consolidated_trend if 'consolidated_direction' in consolidated_trend else None,
+                vol_features=vol_features if 'vol_regime' in vol_features else None,
+                idx=-1
+            )
+            regime_dict = regime_signal.to_dict()
+            dataframe['regime_code'] = regime_dict['code']
+            dataframe['regime_label'] = regime_dict['regime']
+            dataframe['regime_mode'] = regime_dict['mode']
+            dataframe['regime_confidence'] = regime_dict['confidence']
+        except Exception as e:
+            logger.warning(f"Regime engine: {e}")
+            for col in ['regime_code', 'regime_label', 'regime_mode', 'regime_confidence']:
+                if col not in dataframe.columns:
+                    dataframe[col] = 3 if col == 'regime_code' else ('NEUTRAL' if col == 'regime_label' else ('NORMAL' if col == 'regime_mode' else 0.5))
+
+        if dataframe is not None and len(dataframe) > 0:
+            row = dataframe.iloc[-1]
+            self._last_regime = {
+                "label": str(row.get('regime_label', 'NEUTRAL')),
+                "code": int(row.get('regime_code', 3)),
+                "mode": str(row.get('regime_mode', 'NORMAL')),
+                "confidence": float(row.get('regime_confidence', 0.5)),
+            }
         return dataframe
+
+    def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
+        try:
+            wallet = self.wallets.get_total_stake_amount() if hasattr(self, 'wallets') else 0.0
+            self.notify.check_runtime(current_time, wallet, self._last_regime)
+        except Exception as e:
+            logger.debug(f"Notification check skipped: {e}")
 
     def _compute_hmm_target(self, dataframe: DataFrame) -> np.ndarray:
         n = len(dataframe)
@@ -385,14 +523,23 @@ class PhoenixScalperV3(IStrategy):
     def leverage(self, pair: str, current_time: datetime, current_rate: float,
                  proposed_leverage: float, max_leverage: float, entry_tag: str | None,
                  side: str, **kwargs) -> float:
-        return 10.0
+        wallet = self.wallets.get_total_stake_amount()
+        try:
+            dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            regime = str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None and len(dataframe) > 0 else "NORMAL"
+            return self.risk.compute_leverage(wallet, regime)
+        except Exception:
+            return 30.0
 
     def custom_stake_amount(self, pair: str, current_time: datetime, current_rate: float,
                             proposed_stake: float, min_stake: float, max_stake: float,
                             entry_tag: str | None, side: str, **kwargs) -> float:
         wallet = self.wallets.get_total_stake_amount()
-        kelly_75_pct = 0.10
-        return max(min_stake, min(wallet * kelly_75_pct, max_stake))
+        try:
+            kelly_result = self.risk.kelly.compute(wallet_balance=wallet)
+            return self.risk.kelly.compute_stake_amount(wallet, kelly_result, min_stake, max_stake)
+        except Exception:
+            return max(min_stake, min(wallet * 0.10, max_stake))
 
     def confirm_trade_entry(self, pair: str, order_type: str, amount: float, rate: float,
                            time_in_force: str, current_time: datetime, entry_tag: str | None,
@@ -401,13 +548,27 @@ class PhoenixScalperV3(IStrategy):
         if self._current_trading_day != today:
             self._current_trading_day = today
             self._consecutive_losses = 0
-        if self._consecutive_losses >= self.MAX_CONSECUTIVE_LOSSES:
+        if self._consecutive_losses >= self.max_consecutive_losses:
             logger.info(f"Loss breaker active ({self._consecutive_losses} consecutive), rejecting {pair} {side}")
             return False
 
         dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         if dataframe is not None and len(dataframe) > 0:
             last = dataframe.iloc[-1]
+            regime_code = last.get('regime_code', 3)
+            regime_mode = last.get('regime_mode', 'NORMAL')
+
+            if regime_mode == 'CAPITAL_PRESERVATION':
+                logger.info(f"Regime CAPITAL_PRESERVATION, rejecting {pair} {side}")
+                return False
+
+            if regime_code in (5, 6) and side == 'long':
+                logger.info(f"Regime {regime_code} rejected long {pair}")
+                return False
+            if regime_code in (0, 1) and side == 'short':
+                logger.info(f"Regime {regime_code} rejected short {pair}")
+                return False
+
             hmm_p_bull = last.get('hmm_p_bull', 0.5)
             hmm_p_bear = last.get('hmm_p_bear', 0.2)
             if side == 'long' and hmm_p_bear > hmm_p_bull:
@@ -416,11 +577,32 @@ class PhoenixScalperV3(IStrategy):
             if side == 'short' and hmm_p_bull > hmm_p_bear:
                 logger.info(f"Regime filter rejected short {pair}: bull={hmm_p_bull:.2f} > bear={hmm_p_bear:.2f}")
                 return False
+
+        try:
+            wallet = self.wallets.get_total_stake_amount()
+            positions = []
+            if hasattr(self, 'dp') and self.dp:
+                all_trades = self.wallets.get_all_trades() if hasattr(self.wallets, 'get_all_trades') else []
+                for t in all_trades:
+                    if t.get('pair') == pair and not t.get('close_date'):
+                        positions.append({'pair': t['pair'], 'side': t.get('side', side), 'size': abs(t.get('amount', 0))})
+            check = self.risk.pre_entry_check(
+                pair=pair, side=side, wallet_balance=wallet,
+                positions=positions,
+                regime_mode=str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None else "NORMAL",
+                consecutive_losses=self._consecutive_losses,
+                max_consecutive_losses=self.max_consecutive_losses,
+            )
+            if not check.can_trade:
+                logger.info(f"Risk check rejected {pair} {side}: {check.reason}")
+                return False
+        except Exception as e:
+            logger.debug(f"Risk check skipped: {e}")
         return True
 
     def confirm_trade_exit(self, pair: str, trade, order_type: str, amount: float,
-                          rate: float, time_in_force: str, exit_reason: str,
-                          current_time: datetime, **kwargs) -> bool:
+                           rate: float, time_in_force: str, exit_reason: str,
+                           current_time: datetime, **kwargs) -> bool:
         profit_pct = ((rate - trade.open_rate) / trade.open_rate) * 100 * trade.leverage
 
         today = current_time.date()
@@ -433,21 +615,55 @@ class PhoenixScalperV3(IStrategy):
         else:
             self._consecutive_losses = 0
 
+        try:
+            wallet = self.wallets.get_total_stake_amount()
+            self.risk.on_trade_closed(pair, profit_pct / 100.0, wallet)
+        except Exception as e:
+            logger.debug(f"Risk update skipped: {e}")
+
         duration_min = (current_time - trade.open_date_utc).total_seconds() / 60
         direction = "SHORT" if trade.is_short else "LONG"
 
-        result_line = f"+{profit_pct:.2f}%" if profit_pct > 0 else f"{profit_pct:.2f}%"
-        dur_str = f"{int(duration_min)}m" if duration_min < 60 else f"{duration_min/60:.1f}h"
+        try:
+            from core.monitoring.metrics_collector import TradeRecord
+            self.metrics.record_trade(TradeRecord(
+                pair=pair, side=direction,
+                entry_price=trade.open_rate, exit_price=rate,
+                pnl_pct=profit_pct, leverage=trade.leverage,
+                duration_min=duration_min, exit_reason=exit_reason,
+                entry_time=trade.open_date_utc, exit_time=current_time,
+                tag=exit_reason,
+            ))
+            self.health.record_trade()
+        except Exception as e:
+            logger.debug(f"Metrics recording skipped: {e}")
 
-        msg = (
-            f"*PHOENIX SCALPER V3 - CLOSED*\n"
-            f"{'='*25}\n"
-            f"*{pair}* | {direction} | {trade.leverage}x\n"
-            f"*Result:* *{result_line}*\n"
-            f"*Duration:* {dur_str}\n"
-            f"*Reason:* {exit_reason}\n"
-            f"{'='*25}\n"
-            f"_Scalper AI V3_"
+        try:
+            if profit_pct < 0:
+                self.healer.record_error("trade_loss")
+            else:
+                self.healer.record_success()
+        except Exception as e:
+            logger.debug(f"Healer update skipped: {e}")
+
+        try:
+            risk_summary = self.risk.get_risk_summary()
+            dd_pct = risk_summary.get("drawdown_pct", 0.0)
+        except Exception:
+            dd_pct = 0.0
+
+        try:
+            snap = self.metrics.snapshot()
+            win_rate = snap.win_rate
+        except Exception:
+            win_rate = None
+
+        dur_str = f"{int(duration_min)}m" if duration_min < 60 else f"{duration_min/60:.1f}h"
+        self.notify.send_trade_close(
+            pair=pair, direction=direction, leverage=trade.leverage,
+            profit_pct=profit_pct, duration_str=dur_str, exit_reason=exit_reason,
+            regime_label=self._last_regime.get("label"),
+            regime_confidence=self._last_regime.get("confidence"),
+            drawdown_pct=dd_pct, win_rate=win_rate,
         )
-        self.dp.send_msg(msg, always_send=True)
         return True

@@ -194,7 +194,7 @@ def compute_hmm_features(returns: np.ndarray, vol: np.ndarray, volume_change: np
     obs_train_scaled = scaler.fit_transform(obs_train)
     obs_scaled = scaler.transform(obs)
 
-    hmm = RegimeDetector(n_states=3, n_iter=5)
+    hmm = RegimeDetector(n_states=3, n_iter=100)
     hmm.fit(obs_train_scaled)
 
     regime = hmm.predict_regime_fast(obs_scaled)
