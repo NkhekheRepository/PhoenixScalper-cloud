@@ -92,6 +92,8 @@ class PhoenixScalperV2(IStrategy):
         self._healer = None
         self._notify = None
         self._last_regime = {}
+        self._last_entry_time = None
+        self._entries_this_cycle = 0
 
     @property
     def risk(self):
@@ -136,6 +138,9 @@ class PhoenixScalperV2(IStrategy):
             self._healer = SelfHealer()
             self._healer.set_send_alert_fn(
                 lambda sev, title, msg: self.alerts.send_alert(sev, title, msg, category="recovery")
+            )
+            self._healer.set_close_trade_fn(
+                lambda pair, side: self.wallets.close_trade(pair, side) if hasattr(self.wallets, 'close_trade') else None
             )
         return self._healer
 
@@ -330,11 +335,28 @@ class PhoenixScalperV2(IStrategy):
         return dataframe
 
     def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
+        self._entries_this_cycle = 0
         try:
             wallet = self.wallets.get_total_stake_amount() if hasattr(self, 'wallets') else 0.0
             self.notify.check_runtime(current_time, wallet, self._last_regime)
         except Exception as e:
             logger.debug(f"Notification check skipped: {e}")
+        try:
+            trades = self.wallets.get_all_trades() if hasattr(self.wallets, 'get_all_trades') else []
+            open_trades_list = [{"pair": t.get("pair", ""), "side": t.get("side", "")}
+                               for t in trades if not t.get("close_date")]
+            dd_info = self.risk.get_risk_summary() if self._risk else {}
+            actions = self.healer.check_and_recover(
+                current_capital=wallet, peak_capital=dd_info.get("peak_capital", wallet),
+                consecutive_losses=self._consecutive_losses,
+                active_trades=open_trades_list,
+                regime_mode=self._last_regime.get("mode", "NORMAL"),
+            )
+            for a in actions:
+                logger.info(f"Recovery: {a.action_type} - {a.reason}")
+                self.alerts.send_alert(a.severity, f"Recovery: {a.action_type}", a.reason)
+        except Exception as e:
+            logger.debug(f"Healer check skipped: {e}")
 
     def _compute_hmm_target(self, dataframe: DataFrame) -> np.ndarray:
         n = len(dataframe)
@@ -500,7 +522,7 @@ class PhoenixScalperV2(IStrategy):
         try:
             dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
             regime = str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None and len(dataframe) > 0 else "NORMAL"
-            return self.risk.compute_leverage(wallet, regime)
+            return self.risk.compute_leverage(wallet, regime, consecutive_losses=self._consecutive_losses)
         except Exception:
             return 50.0
 
@@ -517,6 +539,68 @@ class PhoenixScalperV2(IStrategy):
     def confirm_trade_entry(self, pair: str, order_type: str, amount: float, rate: float,
                            time_in_force: str, current_time: datetime, entry_tag: str | None,
                            side: str, **kwargs) -> bool:
+        today = current_time.date()
+        if self._current_trading_day != today:
+            self._current_trading_day = today
+            self._consecutive_losses = 0
+
+        if self._consecutive_losses >= self.max_consecutive_losses:
+            logger.info(f"Loss breaker active ({self._consecutive_losses} consecutive), rejecting {pair} {side}")
+            return False
+
+        if self._entries_this_cycle >= 3:
+            logger.info(f"Entry cycle limit ({self._entries_this_cycle}) reached, rejecting {pair} {side}")
+            return False
+
+        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+        if dataframe is not None and len(dataframe) > 0:
+            last = dataframe.iloc[-1]
+            regime_code = last.get('regime_code', 3)
+            regime_mode = last.get('regime_mode', 'NORMAL')
+
+            if regime_mode == 'CAPITAL_PRESERVATION':
+                logger.info(f"Regime CAPITAL_PRESERVATION, rejecting {pair} {side}")
+                return False
+
+            if regime_code in (5, 6) and side == 'long':
+                logger.info(f"Regime {regime_code} rejected long {pair}")
+                return False
+            if regime_code in (0, 1) and side == 'short':
+                logger.info(f"Regime {regime_code} rejected short {pair}")
+                return False
+
+            hmm_p_bull = last.get('hmm_p_bull', 0.5)
+            hmm_p_bear = last.get('hmm_p_bear', 0.2)
+            if side == 'long' and hmm_p_bear > hmm_p_bull * 5:
+                logger.info(f"HMM filter rejected long {pair}: bear={hmm_p_bear:.2f} > bull*5={hmm_p_bull:.2f}")
+                return False
+            if side == 'short' and hmm_p_bull > hmm_p_bear * 5:
+                logger.info(f"HMM filter rejected short {pair}: bull={hmm_p_bull:.2f} > bear*5={hmm_p_bear:.2f}")
+                return False
+
+        try:
+            wallet = self.wallets.get_total_stake_amount()
+            positions = []
+            if hasattr(self, 'dp') and self.dp:
+                all_trades = self.wallets.get_all_trades() if hasattr(self.wallets, 'get_all_trades') else []
+                for t in all_trades:
+                    if t.get('pair') == pair and not t.get('close_date'):
+                        positions.append({'pair': t['pair'], 'side': t.get('side', side), 'size': abs(t.get('amount', 0))})
+            check = self.risk.pre_entry_check(
+                pair=pair, side=side, wallet_balance=wallet,
+                positions=positions,
+                regime_mode=str(dataframe.iloc[-1].get('regime_mode', 'NORMAL')) if dataframe is not None else "NORMAL",
+                consecutive_losses=self._consecutive_losses,
+                max_consecutive_losses=self.max_consecutive_losses,
+            )
+            if not check.can_trade:
+                logger.info(f"Risk check rejected {pair} {side}: {check.reason}")
+                return False
+        except Exception as e:
+            logger.debug(f"Risk check skipped: {e}")
+
+        self._entries_this_cycle += 1
+        self._last_entry_time = current_time
         return True
 
     def confirm_trade_exit(self, pair: str, trade, order_type: str, amount: float,

@@ -45,6 +45,13 @@ class RiskOrchestrator:
         max_consecutive_losses: int = 5,
     ) -> RiskCheck:
         result = RiskCheck(can_trade=True, reason="ok")
+        if not self.drawdown.can_trade():
+            dd_info = self.drawdown.get_info()
+            result.can_trade = False
+            result.reason = "drawdown_blocked"
+            result.drawdown_info = dd_info
+            result.circuit_breaker_active = dd_info.is_circuit_breaker_active
+            return result
         kelly_result = self.kelly.compute(
             wallet_balance=wallet_balance,
             win_rate=win_rate,
@@ -58,6 +65,22 @@ class RiskOrchestrator:
         )
         result.kelly_result = kelly_result
         result.stake_pct = kelly_result.recommended_pct if kelly_result.recommended_pct > 0 else 0.1
+        self.exposure.update_positions(positions)
+        exposure_info = self.exposure.get_info(wallet_balance)
+        result.exposure_info = exposure_info
+        can_enter, enter_reason = self.exposure.can_enter(pair, side, kelly_result.recommended_pct,
+                                                          wallet_balance, regime_mode)
+        if not can_enter:
+            result.can_trade = False
+            result.reason = enter_reason
+            return result
+        if kelly_result.recommended_pct <= 0:
+            result.can_trade = False
+            result.reason = "kelly_zero"
+            return result
+        dd_info = self.drawdown.get_info()
+        result.drawdown_info = dd_info
+        result.circuit_breaker_active = dd_info.is_circuit_breaker_active
         return result
 
     def post_trade_update(self, trade_pnl_pct: float, is_loss: bool, current_capital: float):
@@ -69,7 +92,15 @@ class RiskOrchestrator:
         if is_loss:
             self.exposure.add_cooldown(pair)
 
-    def compute_leverage(self, wallet_balance: float, regime_mode: str = "NORMAL") -> float:
+    def compute_leverage(self, wallet_balance: float, regime_mode: str = "NORMAL",
+                         consecutive_losses: int = 0) -> float:
+        base = 50.0
+        if consecutive_losses >= 3:
+            base = 33.5
+        if consecutive_losses >= 5:
+            base = 16.5
+        if consecutive_losses >= 8:
+            base = 5.0
         mode_mult = {
             "AGGRESSIVE": 1.0,
             "NORMAL": 1.0,
@@ -77,7 +108,7 @@ class RiskOrchestrator:
             "DEFENSIVE": 0.33,
             "CAPITAL_PRESERVATION": 0.1,
         }.get(regime_mode, 0.5)
-        return max(1.0, 50.0 * mode_mult)
+        return max(1.0, base * mode_mult)
 
     def get_risk_summary(self) -> dict:
         dd = self.drawdown.get_info()

@@ -88,6 +88,17 @@ class DrawdownController:
         )
 
     def can_trade(self) -> bool:
+        info = self.get_info()
+        if info.is_circuit_breaker_active:
+            logger.debug("Circuit breaker blocking trades")
+            return False
+        if info.drawdown_pct > self.max_drawdown_pct:
+            logger.warning(f"Max drawdown {self.max_drawdown_pct:.2%} exceeded, blocking trades")
+            return False
+        daily_loss = sum(p for p in self._daily_pnl[-10:] if p < 0)
+        if abs(daily_loss) > self._daily_loss_limit_pct:
+            logger.warning(f"Daily loss limit {self._daily_loss_limit_pct:.2%} exceeded, blocking trades")
+            return False
         return True
 
     def _check_daily_reset(self):

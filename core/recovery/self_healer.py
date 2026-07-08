@@ -78,7 +78,28 @@ class SelfHealer:
         regime_mode: str = "NORMAL",
         data_freshness_seconds: float = 0.0,
     ) -> List[RecoveryAction]:
-        return []
+        actions: List[RecoveryAction] = []
+        now = datetime.now()
+        if self._last_recovery_check and (now - self._last_recovery_check) < self._recovery_interval:
+            return actions
+        self._last_recovery_check = now
+        self._run_checks(current_capital, peak_capital,
+                         consecutive_losses, active_trades, regime_mode,
+                         data_freshness_seconds, actions)
+        for a in actions:
+            self._recovery_history.append(a)
+        if len(self._recovery_history) > 500:
+            self._recovery_history = self._recovery_history[-250:]
+        try:
+            self._state.save_snapshot(StateSnapshot(
+                capital=current_capital, peak_capital=peak_capital,
+                consecutive_losses=consecutive_losses,
+                active_trades_count=len(active_trades or []),
+                regime_mode=regime_mode,
+            ))
+        except Exception:
+            pass
+        return actions
 
     def _run_checks(self, current_capital, peak_capital, consecutive_losses,
                     active_trades, regime_mode, data_freshness_seconds, actions):
